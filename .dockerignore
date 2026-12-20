@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!target/
+!target/release/
+!target/release/veydeck-http-test
+!target/fast-release/
+!target/fast-release/veydeck-http-test
+!frontend/
+!frontend/dist/
+!frontend/dist/**
