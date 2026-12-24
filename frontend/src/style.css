@@ -139,6 +139,7 @@ h3 {
   display: block;
 }
 .history-item .vl-button-content {
+  display: block;
   min-width: 0;
   width: 100%;
 }
@@ -186,13 +187,15 @@ body:has(.history-url-tooltip[aria-describedby]) > .vl-tooltip-content {
   overflow: auto;
   padding: var(--vdl-space-2);
 }
-.work-error {
-  position: fixed;
-  z-index: var(--vdl-z-index-toast);
-  inset-inline-end: var(--vdl-space-2);
-  inset-block-end: var(--vdl-space-2);
-  max-inline-size: min(34rem, calc(100% - var(--vdl-space-4)));
-  overflow-wrap: anywhere;
+/* 通知挂载到 body，避免遮挡右上方的保存和发送按钮。 */
+body:has([data-page='http-test']) .vl-toast-container {
+  top: auto;
+  bottom: var(--vdl-space-4);
+}
+.history-placeholder {
+  flex: 1;
+  display: grid;
+  place-items: center;
 }
 .work-header {
   display: flex;
@@ -373,8 +376,6 @@ body:has(.history-url-tooltip[aria-describedby]) > .vl-tooltip-content {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-.workspace button.icon-button {
   inline-size: 28px;
   block-size: 28px;
   min-inline-size: 28px;
@@ -553,8 +554,26 @@ body:has(.history-url-tooltip[aria-describedby]) > .vl-tooltip-content {
     gap: var(--vdl-space-2);
   }
 }
+@media (max-width: 640px) {
+  .request-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .environment-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .work-header {
+    flex-wrap: wrap;
+  }
+  .work-header .title-input {
+    flex-basis: 100%;
+  }
+  .work-header .actions {
+    margin-inline-start: auto;
+  }
+}
 @media (max-width: 560px) {
   .layout {
+    grid-template-rows: auto minmax(0, 1fr);
     grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {

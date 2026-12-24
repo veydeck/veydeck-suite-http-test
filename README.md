@@ -28,6 +28,19 @@ HTTPS 默认校验证书。受信任的测试服务使用自签名证书时，�
 
 场景中的步骤引用已保存请求。使用 JSON Pointer 提取响应字段，例如 `/data/id` 到 `itemId`，后续可在 URL、查询参数、请求头和正文中引用 `{{itemId}}`。JSON 请求体中，值为完整占位符的字符串会替换为原始 JSON 类型。
 
+## 版本与发布
+
+套件版本以 `Cargo.toml` 的 `[package].version` 为准。使用 Python 3.11 或更高版本执行以下命令。
+
+```sh
+./set-version.sh --print
+./set-version.sh 0.1.0-alpha.2
+```
+
+第二条命令会同步修改 `Cargo.toml` 和 `Cargo.lock` 中当前套件的版本。版本必须符合 SemVer 且能用作 Docker 标签，不支持 `+` 构建元数据。
+
+本地构建默认生成 `veydeck/http-test:<版本>`，可用 `IMAGE_REPOSITORY` 指定其他镜像仓库。提交版本变更后，手动运行 Publish Docker Image 工作流。工作流从所选提交读取版本并发布同名镜像和 Git 标签。如果该标签已指向其他提交，发布会终止。
+
 ## 容器与配置
 
 ```sh

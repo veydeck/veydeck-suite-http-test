@@ -15,6 +15,7 @@ import {
   VeyTabs,
   VeyTag,
   VeyTooltip,
+  VeyToast,
 } from '@veydeck/vue'
 import {
   api,
@@ -43,6 +44,11 @@ import type {
   ScenarioStepResult,
   Step,
 } from './api'
+import { useWorkspaceFeedback } from '@/composables/useWorkspaceFeedback'
+import { useInitialData } from '@/composables/useInitialData'
+import { useRunDetails } from '@/composables/useRunDetails'
+import { displayResponseHeader } from '@/responseHeaders'
+import ResponsePanel from '@/components/ResponsePanel.vue'
 import BodyPreview from './components/BodyPreview.vue'
 import EnvironmentPanel from './components/EnvironmentPanel.vue'
 import ExecutionSettings from './components/ExecutionSettings.vue'
@@ -74,10 +80,6 @@ const requestSections = computed(() => [
   { name: 'headers', label: t('请求头', 'Headers') },
   { name: 'body', label: t('请求体', 'Body') },
 ])
-const responseSections = computed(() => [
-  { name: 'body', label: t('响应正文', 'Response body') },
-  { name: 'headers', label: t('响应头', 'Response headers') },
-])
 const loadSources = computed(() => [
   { name: 'request', label: t('请求', 'Requests') },
   { name: 'scenario', label: t('场景', 'Scenarios') },
@@ -100,6 +102,7 @@ const scenarios = ref<SavedScenario[]>([])
 const historyEntries = ref<HistoryEntry[]>([])
 const historyCursor = ref<string | null>(null)
 const historyLoading = ref(false)
+const historyFailed = ref(false)
 const historySidebar = ref<HTMLElement>()
 const historyFilter = ref('all')
 const historyId = ref('')
@@ -201,15 +204,14 @@ const automaticHeaders = computed(() => {
 })
 const protocol = ref<'http' | 'https'>('https')
 const requestSection = ref('query')
-const responseSection = ref('body')
 const steps = ref<(Step & { editorKey: number })[]>([])
 const scenarioStepsList = ref<HTMLElement>()
 let nextStepKey = 0
 const preview = ref<Preview>()
 const responseError = ref('')
-const currentRun = ref<Run>()
-const error = ref('')
-const busy = ref(false)
+const responseSection = ref('body')
+const operationBusy = ref(false)
+const busy = computed(() => operationBusy.value || initializing.value)
 const variables = ref('')
 const environments = ref<SavedEnvironment[]>([])
 const activeEnvironmentKey = `veydeck.http-test.environment:${window.location.pathname}`
@@ -268,8 +270,6 @@ watch(
     missingField.value = undefined
   },
 )
-let timer: ReturnType<typeof setInterval> | undefined
-let runTrackingSequence = 0
 let historySequence = 0
 let disposed = false
 
@@ -285,14 +285,31 @@ async function loadHistoryPage(first = false) {
   try {
     const page = await api<HistoryPage>(`history?${query}`)
     if (disposed || sequence !== historySequence) return
+    historyFailed.value = false
     const entries = page.entries.filter((entry) => !deletedHistory.has(historyKey(entry)))
-    historyEntries.value = first ? entries : [...historyEntries.value, ...entries]
-    historyCursor.value = page.nextCursor
-    if (first && !entries.some((entry) => historyKey(entry) === historyId.value)) {
+    // 后台补入新记录时保留已加载的后续页、用户选择和滚动锚点。
+    const previous = historyEntries.value
+    const keys = new Set(entries.map(historyKey))
+    const overlaps = first && previous.some((entry) => keys.has(historyKey(entry)))
+    if (overlaps) {
+      const selected = selectedHistory.value
+      if (selected) historyId.value = historyKey(selected)
+      historyEntries.value = [
+        ...entries,
+        ...previous.filter((entry) => !keys.has(historyKey(entry))),
+      ]
+    } else {
+      historyEntries.value = first ? entries : [...previous, ...entries]
+      historyCursor.value = page.nextCursor
+    }
+    if (first && !overlaps && !keys.has(historyId.value)) {
       historyId.value = ''
     }
   } catch (cause) {
-    if (!disposed && sequence === historySequence) report(cause)
+    if (!disposed && sequence === historySequence) {
+      if (first && !historyEntries.value.length) historyFailed.value = true
+      report(cause)
+    }
   } finally {
     if (sequence === historySequence) historyLoading.value = false
   }
@@ -300,6 +317,7 @@ async function loadHistoryPage(first = false) {
 
 /** 切换模块或筛选条件时回到列表顶部。 */
 function resetHistory() {
+  historyFailed.value = false
   historyEntries.value = []
   historyCursor.value = null
   deletedHistory.clear()
@@ -373,53 +391,10 @@ function deleteHistoryRecord() {
   })
 }
 
-/** 取消详情轮询和仍在等待返回的旧详情。 */
-function stopRunTracking() {
-  runTrackingSequence++
-  if (timer) clearInterval(timer)
-  timer = undefined
-}
-
 /** 将详情中的最新状态同步到侧栏摘要。 */
 function updateRunDetails(run: Run) {
-  currentRun.value = run
   const entry = historyEntries.value.find((item) => item.kind === 'run' && item.id === run.id)
   if (entry?.kind === 'run') entry.status = run.status
-}
-
-/** 保留稳定的运行轮询，直到任务写入终态。 */
-async function followRun(id: string) {
-  stopRunTracking()
-  const sequence = runTrackingSequence
-  const detailPath = `runs/${encodeURIComponent(id)}`
-  const refresh = async () => {
-    const latest = await api<Run>(detailPath)
-    if (disposed || sequence !== runTrackingSequence) return
-    updateRunDetails(latest)
-    if (!['running', 'stopping'].includes(latest.status)) {
-      stopRunTracking()
-    }
-  }
-  if (currentRun.value?.id !== id) currentRun.value = undefined
-  const first = await api<Run>(detailPath).catch((cause) => {
-    if (!disposed && sequence === runTrackingSequence) throw cause
-  })
-  if (!first || disposed || sequence !== runTrackingSequence) return
-  updateRunDetails(first)
-  if (['running', 'stopping'].includes(first.status)) {
-    let polling = false
-    timer = setInterval(async () => {
-      if (polling) return
-      polling = true
-      try {
-        await refresh()
-      } catch (cause) {
-        if (sequence === runTrackingSequence) report(cause)
-      } finally {
-        polling = false
-      }
-    }, 1000)
-  }
 }
 
 /** 诊断缺失变量时只显示字段和环境，不暴露其他变量的值。 */
@@ -537,22 +512,21 @@ function errorText(cause: unknown) {
   return labels ? t(...labels) : reason
 }
 
-/** 保留当前操作的错误提示。 */
-function report(cause: unknown) {
-  error.value = errorText(cause)
-}
-
+const { toasts, report, closeToast } = useWorkspaceFeedback(errorText)
+const { currentRun, failedRunId, followRun, stopRunTracking } = useRunDetails(
+  updateRunDetails,
+  report,
+)
 /** 串行提交用户操作，同时报告服务错误。 */
 async function perform(action: () => Promise<void>) {
   if (busy.value) return
-  error.value = ''
-  busy.value = true
+  operationBusy.value = true
   try {
     await action()
   } catch (cause) {
     report(cause)
   } finally {
-    busy.value = false
+    operationBusy.value = false
   }
 }
 
@@ -603,8 +577,8 @@ function selectRequest(saved?: SavedRequest) {
   }
   preview.value = undefined
   responseError.value = ''
-  requestSection.value = 'query'
   responseSection.value = 'body'
+  requestSection.value = 'query'
   if (requestPage.value !== 'requests') void router.push({ name: 'requests' })
 }
 
@@ -763,16 +737,29 @@ const sendRequest = (download = false) =>
         const detail = cause.cause as MissingVariable
         failure = variableError(detail, environment)
         field = detail.field
-      } else failure = errorText(cause)
+      } else if (
+        cause instanceof Error &&
+        [
+          'dnsError',
+          'connectionRefused',
+          'connectTimeout',
+          'tlsHandshakeError',
+          'timeout',
+          'tlsCertificateError',
+          'transportError',
+        ].includes(cause.message)
+      ) {
+        failure = errorText(cause)
+      } else throw cause
     } finally {
-      if (tab.value === 'runs') resetHistory()
+      if (tab.value === 'runs') void loadHistoryPage(true)
     }
     if (result?.downloadId && result.file) {
       // 原生下载保持流式传输，只在当前响应仍然可见时显示传输错误。
       const transfer = api<void>(`downloads/${encodeURIComponent(result.downloadId)}/result`)
       startBrowserDownload(result.downloadId, result.file.name)
       void transfer.catch((cause) => {
-        if (preview.value?.downloadId === result.downloadId) responseError.value = errorText(cause)
+        if (preview.value?.downloadId === result.downloadId) report(cause)
       })
     }
     if (request.value !== draft) return
@@ -828,7 +815,6 @@ const saveScenario = () =>
 async function verifyScenario() {
   if (scenarioBusy.value || !scenarioReady.value) return
   scenarioRunning.value = true
-  error.value = ''
   const environment = environmentTitle.value
   const draft = steps.value
   try {
@@ -995,41 +981,7 @@ const requestRecordDetails = computed(() => {
   ]
 })
 
-const responseHeaderSpellings = new Map([
-  ['content-md5', 'Content-MD5'],
-  ['dnt', 'DNT'],
-  ['etag', 'ETag'],
-  ['te', 'TE'],
-  ['www-authenticate', 'WWW-Authenticate'],
-  ['x-dns-prefetch-control', 'X-DNS-Prefetch-Control'],
-  ['x-xss-protection', 'X-XSS-Protection'],
-])
-
-/** 按惯用拼写显示响应头，包括常见缩写。 */
-function displayResponseHeader(name: string) {
-  const lower = name.toLowerCase()
-  return (
-    responseHeaderSpellings.get(lower) ??
-    lower.replace(/(^|-)[a-z]/g, (prefix) => prefix.toUpperCase())
-  )
-}
-
-/** 展示服务端提供的文件名称、类型和大小。 */
-const responseFileDetails = computed(() => {
-  const file = preview.value?.file
-  if (!file) return []
-  return [
-    { label: 'Filename', value: file.name },
-    { label: 'Content-Type', value: file.contentType ?? '—' },
-    {
-      label: 'Size',
-      value: file.size === null ? t('未知', 'Unknown') : file.size.toLocaleString() + ' B',
-    },
-  ]
-})
-
 watch(tab, () => {
-  error.value = ''
   historyMenu.value?.hidePopover()
   if (tab.value !== 'settings') pendingRun.value = undefined
 })
@@ -1053,52 +1005,66 @@ watch(
       stopRunTracking()
       currentRun.value = undefined
     } else if (currentRun.value?.id !== id) {
-      void followRun(id).catch(report)
+      void followRun(id)
     }
   },
 )
-onMounted(() =>
-  perform(async () => {
-    const [config, savedRequests, savedScenarios, savedEnvironments] = await Promise.all([
-      api<{ limits: RunLimits }>('config'),
-      api<SavedRequest[]>('requests'),
-      api<SavedScenario[]>('scenarios'),
-      api<SavedEnvironment[]>('environments'),
-    ])
-    limits.value = config.limits
-    for (const key of runLimitKeys) {
-      const value = options.value[key]
-      if (value !== null) options.value[key] = Math.min(value, config.limits[key])
-    }
-    requests.value = savedRequests
-    scenarios.value = savedScenarios
-    environments.value = savedEnvironments
-    try {
-      const id = window.localStorage.getItem(activeEnvironmentKey)
-      if (id && savedEnvironments.some((environment) => environment.id === id)) {
-        activeEnvironmentId.value = id
+const {
+  loading: initializing,
+  failed: initialFailed,
+  load: retryInitial,
+} = useInitialData(
+  [
+    async () => {
+      const config = await api<{ limits: RunLimits }>('config')
+      limits.value = config.limits
+      for (const key of runLimitKeys) {
+        const value = options.value[key]
+        if (value !== null) options.value[key] = Math.min(value, config.limits[key])
       }
-    } catch {
-      // 浏览器限制存储时，环境仍可手动选择。
-    }
-    selectEnvironment(activeEnvironment.value)
-  }),
+    },
+    async () => {
+      requests.value = await api<SavedRequest[]>('requests')
+    },
+    async () => {
+      scenarios.value = await api<SavedScenario[]>('scenarios')
+    },
+    async () => {
+      const saved = await api<SavedEnvironment[]>('environments')
+      environments.value = saved
+      try {
+        const id = window.localStorage.getItem(activeEnvironmentKey)
+        if (id && saved.some((environment) => environment.id === id)) activeEnvironmentId.value = id
+      } catch {
+        // 浏览器限制存储时，环境仍可手动选择。
+      }
+      // 环境读取较慢或重试成功时，保留用户已填写的草稿。
+      if (
+        !editingEnvironmentId.value &&
+        !environmentName.value &&
+        !environmentFields.value.some((field) => field.name || field.value) &&
+        environmentSection.value === 'environment'
+      )
+        selectEnvironment(activeEnvironment.value)
+    },
+  ],
+  report,
 )
 onMounted(() => window.addEventListener('pointerdown', dismissHistoryMenu, true))
 onBeforeUnmount(() => {
   disposed = true
-  stopRunTracking()
   window.removeEventListener('pointerdown', dismissHistoryMenu, true)
 })
 </script>
 
 <template>
   <main class="workspace" data-page="http-test">
-    <header class="topbar">
+    <VeyToast :toasts="toasts" :close-label="t('关闭', 'Close')" @close="closeToast" />
+    <header class="topbar" data-ui="workspace-toolbar">
       <div class="brand">
         <img :src="iconUrl" alt="" /><strong>{{ localeTitle }}</strong>
       </div>
-      <nav :aria-label="t('工作区', 'Workspaces')">
+      <nav data-ui="workspace-tabs" :aria-label="t('工作区', 'Workspaces')">
         <VeyTabs
           :model-value="tab"
           :tabs="tabs"
@@ -1109,6 +1075,14 @@ onBeforeUnmount(() => {
 
     <div class="layout">
       <aside class="sidebar" data-slot="library">
+        <VeyButton
+          v-if="initialFailed"
+          data-ui="retry-initial"
+          :loading="initializing"
+          :disabled="operationBusy"
+          @click="retryInitial"
+          >{{ t('重试加载', 'Retry loading') }}</VeyButton
+        >
         <div v-if="tab === 'runs'" class="history-filter">
           <VeySelect
             v-model="historyFilter"
@@ -1124,6 +1098,8 @@ onBeforeUnmount(() => {
               <VeyButton
                 size="small"
                 class="icon-button"
+                data-ui="new-request"
+                :title="t('新请求', 'New request')"
                 :aria-label="t('新请求', 'New request')"
                 @click="selectRequest()"
               >
@@ -1148,6 +1124,8 @@ onBeforeUnmount(() => {
               <VeyButton
                 size="small"
                 class="icon-button"
+                data-ui="new-scenario"
+                :title="t('新场景', 'New scenario')"
                 :aria-label="t('新场景', 'New scenario')"
                 @click="selectScenario()"
               >
@@ -1203,6 +1181,8 @@ onBeforeUnmount(() => {
               <VeyButton
                 size="small"
                 class="icon-button"
+                data-ui="new-environment"
+                :title="t('新环境', 'New environment')"
                 :aria-label="t('新环境', 'New environment')"
                 @click="selectEnvironment()"
               >
@@ -1287,10 +1267,10 @@ onBeforeUnmount(() => {
               v-if="historyCursor"
               class="list-item"
               data-ui="history-load-more"
-              :disabled="historyLoading"
+              :loading="historyLoading"
               @click="loadHistoryPage()"
             >
-              {{ historyLoading ? t('加载中…', 'Loading…') : t('加载更多', 'Load more') }}
+              {{ t('加载更多', 'Load more') }}
             </VeyButton>
           </template>
         </div>
@@ -1310,9 +1290,6 @@ onBeforeUnmount(() => {
         }"
         data-slot="content"
       >
-        <div v-if="error" class="work-error">
-          <VeyAlert type="error" role="alert">{{ error }}</VeyAlert>
-        </div>
         <template v-if="tab === 'requests'">
           <div class="work-header request-toolbar" data-ui="request-toolbar">
             <VeyInput
@@ -1325,7 +1302,9 @@ onBeforeUnmount(() => {
               <VeyButton v-if="requestId" :disabled="busy" @click="deleteRequest">{{
                 t('删除', 'Delete')
               }}</VeyButton>
-              <VeyButton :disabled="busy" @click="saveRequest">{{ t('保存', 'Save') }}</VeyButton>
+              <VeyButton data-ui="request-save" :disabled="busy" @click="saveRequest">{{
+                t('保存', 'Save')
+              }}</VeyButton>
               <VeySplitButton
                 data-ui="request-send-actions"
                 :label="t('发送', 'Send')"
@@ -1421,73 +1400,16 @@ onBeforeUnmount(() => {
                 />
               </div>
             </div>
-            <div v-else class="request-panel-body response" data-ui="response">
-              <template v-if="preview">
-                <div class="inline response-summary">
-                  <VeyTag
-                    :type="
-                      preview.status >= 400
-                        ? 'danger'
-                        : preview.status >= 300
-                          ? 'warning'
-                          : 'success'
-                    "
-                  >
-                    {{ preview.status }}
-                  </VeyTag>
-                  <span>{{ preview.elapsedMs.toFixed(1) }} ms</span>
-                </div>
-                <VeyTabs
-                  v-model="responseSection"
-                  variant="inline"
-                  class="request-content-tabs"
-                  :tabs="responseSections"
-                />
-              </template>
-              <div
-                v-if="preview || responseError"
-                class="response-content"
-                data-ui="response-content"
-                tabindex="0"
-                role="region"
-                :aria-label="t('响应内容', 'Response content')"
-              >
-                <VeyAlert v-if="responseError" type="error" data-ui="response-error" role="alert">
-                  {{ responseError }}
-                </VeyAlert>
-                <template v-else-if="preview">
-                  <VeyDescriptions
-                    v-if="responseSection === 'headers'"
-                    class="response-details"
-                    data-ui="response-headers"
-                    :items="
-                      preview.headers.map((field) => ({
-                        label: displayResponseHeader(field.name),
-                        value: field.value,
-                      }))
-                    "
-                    :column="1"
-                  />
-                  <VeyDescriptions
-                    v-else-if="preview.file"
-                    class="response-details"
-                    data-ui="response-file"
-                    :items="responseFileDetails"
-                    :column="1"
-                  />
-                  <BodyPreview v-else-if="preview.body" :message="preview" />
-                </template>
-              </div>
-              <VeyEmpty
-                v-else
-                class="response-empty"
-                :description="t('发送后在这里查看响应', 'Send a request to see its response')"
-              />
-            </div>
+            <ResponsePanel
+              v-else
+              v-model="responseSection"
+              :preview="preview"
+              :response-error="responseError"
+            />
           </div>
         </template>
         <template v-else-if="tab === 'scenarios'">
-          <div class="work-header">
+          <div class="work-header" data-ui="scenario-toolbar">
             <VeyInput
               v-model="scenarioName"
               class="title-input"
@@ -1507,7 +1429,7 @@ onBeforeUnmount(() => {
               <VeyButton
                 type="primary"
                 :disabled="scenarioBusy || !scenarioReady"
-                :aria-busy="scenarioRunning"
+                :loading="scenarioRunning"
                 data-ui="scenario-verify"
                 @click="verifyScenario"
               >
@@ -1593,6 +1515,8 @@ onBeforeUnmount(() => {
                       <VeyButton
                         size="small"
                         class="icon-button"
+                        data-ui="remove-extraction"
+                        :title="t('删除提取规则', 'Delete extraction')"
                         :aria-label="t('删除提取规则', 'Delete extraction')"
                         :disabled="scenarioBusy"
                         @click="step.extract.splice(ruleIndex, 1)"
@@ -1825,14 +1749,23 @@ onBeforeUnmount(() => {
             </div>
             <RunDetail :run="currentRun" :error-text="errorText" />
           </div>
-          <VeyEmpty
-            v-else
-            :description="
-              selectedHistory || historyLoading
-                ? t('正在读取记录', 'Loading records')
-                : t('暂无记录', 'No records')
-            "
-          />
+          <div v-else class="history-placeholder" data-ui="history-placeholder">
+            <VeyButton
+              v-if="historyFailed || failedRunId"
+              data-ui="retry-history"
+              :loading="historyLoading"
+              @click="historyFailed ? loadHistoryPage(true) : followRun(failedRunId)"
+              >{{ t('重试', 'Retry') }}</VeyButton
+            >
+            <VeyEmpty
+              v-else
+              :description="
+                selectedHistory || historyLoading
+                  ? t('正在读取记录', 'Loading records')
+                  : t('暂无记录', 'No records')
+              "
+            />
+          </div>
         </template>
       </section>
     </div>

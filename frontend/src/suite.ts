@@ -9,12 +9,8 @@ export const bridge = createSuiteBridge({
 })
 
 export const locale = ref('zh-CN')
-export const glass = ref(bridge.getThemeSnapshot().glassEnabled)
 bridge.subscribeLocale(({ locale: next }) => {
   locale.value = next
-})
-bridge.subscribeTheme((theme) => {
-  glass.value = theme.glassEnabled
 })
 export const english = computed(() => locale.value.startsWith('en'))
 

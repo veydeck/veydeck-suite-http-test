@@ -181,7 +181,7 @@ async fn replay_reuses_event_id_and_marks_delivery_only_after_success() {
     std::fs::write(dir.join("test-token"), "fixture").unwrap();
     std::fs::write(&descriptor, json!({
         "schemaVersion":1,"platformVersion":"0.1.0-alpha.5","suiteId":"veydeck.http-test","instanceId":"test",
-        "endpoint":{"kind":"unix","socketPath":socket,"baseUrl":"http://localhost"},
+        "endpoint":{"kind":"unix","socketPath":socket,"baseUrl":"http://local"},
         "credential":{"tokenPath":dir.join("test-token")},"capabilities":["operation-logs.write"]
     }).to_string()).unwrap();
     let client = RuntimeClient::from_path(&descriptor, "operation-logs.write")

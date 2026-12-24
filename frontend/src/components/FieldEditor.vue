@@ -37,6 +37,8 @@ watch(
       <VeyButton
         size="small"
         class="icon-button"
+        :data-ui="index === fields.length - 1 ? 'add-field' : 'remove-field'"
+        :title="index === fields.length - 1 ? t('新增', 'Add') : t('移除', 'Remove')"
         :aria-label="index === fields.length - 1 ? t('新增', 'Add') : t('移除', 'Remove')"
         @click="index === fields.length - 1 ? addField() : fields.splice(index, 1)"
       >
