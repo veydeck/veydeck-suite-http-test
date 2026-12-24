@@ -39,6 +39,8 @@ HTTPS 默认校验证书。受信任的测试服务使用自签名证书时，�
 
 第二条命令会同步修改 `Cargo.toml` 和 `Cargo.lock` 中当前套件的版本。版本必须符合 SemVer 且能用作 Docker 标签，不支持 `+` 构建元数据。
 
+设置版本时会同步更新 GitHub Actions 运行名称（`Publish 镜像仓库:版本`）。发布前自动执行 `./set-version.sh --check`，版本不一致时停止发布。
+
 本地构建默认生成 `veydeck/http-test:<版本>`，可用 `IMAGE_REPOSITORY` 指定其他镜像仓库。提交版本变更后，手动运行 Publish Docker Image 工作流。工作流从所选提交读取版本并发布同名镜像和 Git 标签。如果该标签已指向其他提交，发布会终止。
 
 ## 容器与配置
