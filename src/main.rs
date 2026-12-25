@@ -4,6 +4,7 @@ mod api;
 mod download;
 mod http;
 mod models;
+mod response_history;
 mod runner;
 mod store;
 
@@ -37,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let db = store::open(&data).await?;
+    tokio::spawn(response_history::cleanup_loop(db.clone(), shutdown.clone()));
     let state = api::State::new(
         db,
         http::HttpExecutor::new()?,

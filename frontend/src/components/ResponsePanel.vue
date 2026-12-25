@@ -1,31 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { VeyAlert, VeyDescriptions, VeyEmpty, VeyTabs, VeyTag } from '@veydeck/vue'
+import { VeyEmpty, VeyTabs, VeyTag } from '@veydeck/vue'
 import type { Preview } from '@/api'
-import { displayResponseHeader } from '@/responseHeaders'
 import { t } from '@/suite'
-import BodyPreview from './BodyPreview.vue'
+import MessagePreview from './MessagePreview.vue'
 
-const props = defineProps<{ preview?: Preview; responseError: string }>()
+const props = defineProps<{ preview?: Preview }>()
 const responseSection = defineModel<string>({ required: true })
 const responseSections = computed(() => [
   { name: 'body', label: t('响应正文', 'Response body') },
   { name: 'headers', label: t('响应头', 'Response headers') },
 ])
-/** 展示服务端提供的文件名称、类型和大小。 */
-const responseFileDetails = computed(() => {
-  const file = props.preview?.file
-  if (!file) return []
-  return [
-    { label: t('文件名', 'Filename'), value: file.name },
-    { label: 'Content-Type', value: file.contentType ?? '—' },
-    {
-      label: t('大小', 'Size'),
-      value: file.size === null ? t('未知', 'Unknown') : file.size.toLocaleString() + ' B',
-    },
-  ]
+/** 截断正文只标注预览大小，附件仍以文件详情为准。 */
+const bodySize = computed(() => {
+  if (!props.preview || props.preview.file) return ''
+  const { bodyBytes, truncated } = props.preview
+  const size = bodyBytes < 1024 ? bodyBytes + ' B' : (bodyBytes / 1024).toFixed(1) + ' KiB'
+  return truncated ? t('预览 ', 'Preview ') + size : size
 })
 </script>
+
 <template>
   <div class="request-panel-body response" data-ui="response">
     <template v-if="preview">
@@ -36,48 +30,17 @@ const responseFileDetails = computed(() => {
           {{ preview.status }}
         </VeyTag>
         <span>{{ preview.elapsedMs.toFixed(1) }} ms</span>
+        <span v-if="bodySize" data-ui="body-size">{{ bodySize }}</span>
       </div>
-      <VeyTabs
-        v-model="responseSection"
-        variant="inline"
-        class="request-content-tabs"
-        :tabs="responseSections"
-      />
+      <MessagePreview :message="preview" :section="responseSection">
+        <VeyTabs
+          v-model="responseSection"
+          variant="inline"
+          class="request-content-tabs"
+          :tabs="responseSections"
+        />
+      </MessagePreview>
     </template>
-    <div
-      v-if="preview || responseError"
-      class="response-content"
-      data-ui="response-content"
-      tabindex="0"
-      role="region"
-      :aria-label="t('响应内容', 'Response content')"
-    >
-      <VeyAlert v-if="responseError" type="error" data-ui="response-error" role="alert">
-        {{ responseError }}
-      </VeyAlert>
-      <template v-else-if="preview">
-        <VeyDescriptions
-          v-if="responseSection === 'headers'"
-          class="response-details"
-          data-ui="response-headers"
-          :items="
-            preview.headers.map((field) => ({
-              label: displayResponseHeader(field.name),
-              value: field.value,
-            }))
-          "
-          :column="1"
-        />
-        <VeyDescriptions
-          v-else-if="preview.file"
-          class="response-details"
-          data-ui="response-file"
-          :items="responseFileDetails"
-          :column="1"
-        />
-        <BodyPreview v-else-if="preview.body" :message="preview" />
-      </template>
-    </div>
     <VeyEmpty
       v-else
       class="response-empty"
@@ -85,3 +48,10 @@ const responseFileDetails = computed(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.response .request-content-tabs {
+  width: auto;
+  flex: 1 0 max-content;
+}
+</style>

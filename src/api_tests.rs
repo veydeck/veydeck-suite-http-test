@@ -232,3 +232,239 @@ async fn replay_reuses_event_id_and_marks_delivery_only_after_success() {
     assert_eq!(*events.lock().await, vec![json!(id), json!(id)]);
     server.abort();
 }
+
+/// 目标确实返回 502 时保留报文，等待响应超时则只提供脱敏的执行诊断。
+#[tokio::test]
+async fn send_distinguishes_http_status_from_transport_failure() {
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/gateway",
+            get(|| async { (StatusCode::BAD_GATEWAY, "upstream") }),
+        )
+        .route(
+            "/slow",
+            get(|| async { std::future::pending::<()>().await }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let draft = |path: &str, timeout: u64| json!({"request":{"method":"GET","url":format!("{base}/{path}"),"timeoutMs":timeout}});
+    let response = fixture
+        .call("POST", "/api/send", draft("gateway", 2000), 200)
+        .await;
+    assert_eq!(response["kind"], "response");
+    assert_eq!(response["status"], 502);
+    assert_eq!(response["body"], "upstream");
+    assert_eq!(response["bodyBytes"], 8);
+    let failure = fixture
+        .call("POST", "/api/send", draft("slow", 150), 200)
+        .await;
+    assert_eq!(failure, json!({"kind":"failure","error":"timeout"}));
+    let history = fixture
+        .call("GET", "/api/request-records", Value::Null, 200)
+        .await;
+    assert_eq!(history[0]["error"], "timeout");
+    assert!(history[0]["status"].is_null());
+    assert_eq!(history[1]["status"], 502);
+    assert!(history[1]["error"].is_null());
+    let invalid = fixture
+        .call("POST", "/api/send", draft("{{missing}}", 1000), 400)
+        .await;
+    assert_eq!(invalid["error"], "missingVariable");
+    assert_eq!(invalid["missingVariable"]["field"], "path");
+    server.abort();
+}
+
+/// 启用前不留正文，启用后保存错误响应，列表仍只返回不含敏感字段的摘要。
+#[tokio::test]
+async fn history_keeps_opt_in_responses_out_of_the_summary_list() {
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/data?key=private", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/data",
+        get(|| async {
+            (
+                StatusCode::BAD_GATEWAY,
+                [
+                    ("content-type", "application/problem+json"),
+                    ("set-cookie", "session=secret"),
+                    ("authorization", "private"),
+                    ("x-api-key", "private"),
+                ],
+                r#"{"data":"history-body"}"#,
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = fixture
+        .call(
+            "POST",
+            "/api/environments",
+            json!({"name":"环境","variables":{}}),
+            200,
+        )
+        .await;
+    let mut body = json!({"name":"模板","request":{"method":"GET","url":url,"timeoutMs":2000}});
+    let settings = fixture
+        .call("GET", "/api/history/settings", Value::Null, 200)
+        .await;
+    assert_eq!(
+        settings,
+        json!({"enabled":false,"maxBodyKib":1024,"maxRecords":500,"retentionDays":7})
+    );
+    fixture.call("POST", "/api/send", body.clone(), 200).await;
+    let mut enabled = settings;
+    enabled["enabled"] = json!(true);
+    fixture
+        .call("PUT", "/api/history/settings", enabled.clone(), 200)
+        .await;
+    fixture.call("POST", "/api/send", body.clone(), 200).await;
+    body["environmentId"] = env["id"].clone();
+    body["name"] = json!("模板改名");
+    fixture.call("POST", "/api/send", body, 200).await;
+    let page = fixture.call("GET", "/api/history", Value::Null, 200).await;
+    let rows = page["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(!page.to_string().contains("history-body"));
+    assert!(!page.to_string().contains("private"));
+    let path = |i: usize| format!("/api/request-records/{}", rows[i]["id"].as_str().unwrap());
+    let first = fixture.call("GET", &path(2), Value::Null, 200).await;
+    assert_eq!(first["bodyState"], "disabled");
+    assert!(first["payload"].is_null());
+    let detail = fixture.call("GET", &path(1), Value::Null, 200).await;
+    assert_eq!(detail["id"], rows[1]["id"]);
+    assert_eq!(detail["name"], "模板");
+    assert_eq!(detail["status"], 502);
+    assert_eq!(detail["environmentName"], DEFAULT_ENVIRONMENT_NAME);
+    assert_eq!(detail["payload"]["body"], r#"{"data":"history-body"}"#);
+    assert!(!detail.to_string().contains("secret"));
+    assert!(!detail.to_string().contains("private"));
+    assert_eq!(rows[0]["name"], "模板改名");
+    assert_eq!(rows[0]["environmentName"], "环境");
+    enabled["maxRecords"] = json!(1);
+    fixture
+        .call("PUT", "/api/history/settings", enabled.clone(), 200)
+        .await;
+    assert_eq!(
+        fixture.call("GET", &path(1), Value::Null, 200).await["bodyState"],
+        "expired"
+    );
+    enabled["maxBodyKib"] = json!(1025);
+    fixture
+        .call("PUT", "/api/history/settings", enabled, 400)
+        .await;
+    fixture.call("DELETE", &path(0), Value::Null, 204).await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM response_payloads")
+        .fetch_one(&fixture.state.0.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    server.abort();
+}
+
+/// 正文上限以字节计且不拆开多字节字符，二进制与附件在失败状态下也不得误存。
+#[tokio::test]
+async fn history_limits_bytes_and_expires_without_losing_summaries() {
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/text", get(|| async { "中".repeat(500) }))
+        .route("/file", get(|| async { vec![0, 1, 2] }))
+        .route(
+            "/bad",
+            get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    [("content-type", "text/plain")],
+                    vec![0xff, 1],
+                )
+            }),
+        )
+        .route(
+            "/attachment",
+            get(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    [("content-disposition", "attachment")],
+                    "hidden",
+                )
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let settings = json!({"enabled":true,"maxBodyKib":1,"maxRecords":10,"retentionDays":1});
+    fixture
+        .call("PUT", "/api/history/settings", settings.clone(), 200)
+        .await;
+    for (route, state) in [
+        ("text", "stored"),
+        ("file", "file"),
+        ("bad", "binary"),
+        ("attachment", "binary"),
+    ] {
+        fixture.call("POST","/api/send",json!({"request":{"method":"GET","url":format!("{base}/{route}"),"timeoutMs":2000}}),200).await;
+        let entries = fixture
+            .call("GET", "/api/request-records", Value::Null, 200)
+            .await;
+        let path = format!(
+            "/api/request-records/{}",
+            entries[0]["id"].as_str().unwrap()
+        );
+        let detail = fixture.call("GET", &path, Value::Null, 200).await;
+        assert_eq!(detail["bodyState"], state);
+        if route == "text" {
+            assert_eq!(detail["payload"]["body"], "中".repeat(341));
+            assert_eq!(detail["payload"]["truncated"], true);
+            assert_eq!(detail["responseBytes"], 1500);
+        } else {
+            assert!(detail["payload"].is_null());
+        }
+    }
+    sqlx::query("UPDATE response_payloads SET launched_at_ms=1")
+        .execute(&fixture.state.0.db)
+        .await
+        .unwrap();
+    let pool = store::open(&fixture.path).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM response_payloads")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store::list_request_records(&pool).await.unwrap().len(), 4);
+    assert_eq!(
+        fixture
+            .call("GET", "/api/history/settings", Value::Null, 200)
+            .await,
+        settings
+    );
+    pool.close().await;
+    server.abort();
+}
+
+/// 使用旧版实际表结构升级，确认历史摘要不丢失，未保存的报文保持为空。
+#[tokio::test]
+async fn history_migration_preserves_old_summaries() {
+    let path = std::env::temp_dir().join(format!("http-history-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path.join("http-test.db"))
+        .create_if_missing(true);
+    let db = SqlitePool::connect_with(options).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE request_records (
+        id TEXT PRIMARY KEY, method TEXT NOT NULL, url TEXT, launched_at_ms INTEGER NOT NULL, elapsed_ms REAL NOT NULL, status INTEGER, error TEXT
+    );
+    INSERT INTO request_records VALUES('old','GET','https://test/',10,13.5,201,NULL);").execute(&db).await.unwrap();
+    db.close().await;
+    let db = store::open(&path).await.unwrap();
+    let detail =
+        serde_json::to_value(response_history::detail(&db, "old").await.unwrap().unwrap()).unwrap();
+    assert_eq!(detail["status"], 201);
+    assert_eq!(detail["bodyState"], "legacy");
+    assert!(detail["payload"].is_null());
+    db.close().await;
+    std::fs::remove_dir_all(path).unwrap();
+}

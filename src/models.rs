@@ -45,6 +45,7 @@ pub struct RequestDraft {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendRequest {
+    pub name: Option<String>,
     pub request: RequestSpec,
     pub environment_id: Option<String>,
     #[serde(default)]
@@ -69,6 +70,8 @@ pub const DEFAULT_ENVIRONMENT_NAME: &str = "默认环境";
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestRecord {
+    pub name: Option<String>,
+    pub environment_name: Option<String>,
     pub id: String,
     pub method: String,
     pub url: Option<String>,
@@ -267,6 +270,11 @@ pub struct StartRun {
 #[serde(rename_all = "camelCase")]
 pub struct ResponsePreview {
     pub status: u16,
+    /// 正文解码前实际保留的字节数，截断时只计入预览部分。
+    pub body_bytes: usize,
+    /// 在有损解码前判断原始响应是否可作为文本留存。
+    #[serde(skip)]
+    pub is_utf8: bool,
     pub elapsed_ms: f64,
     pub headers: Vec<Field>,
     pub body: String,

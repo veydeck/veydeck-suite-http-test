@@ -3,7 +3,8 @@ import { createSuiteBridge } from '@veydeck/suite-sdk'
 
 /** 跟随 Veydeck 窗口、主题和语言。 */
 export const bridge = createSuiteBridge({
-  capabilities: ['theme', 'locale', 'window'],
+  capabilities: ['theme', 'locale', 'window', 'notification'],
+  targetOrigin: window.location.origin,
   supportedLocales: ['zh-CN', 'en-US'],
   defaultLocale: 'zh-CN',
 })

@@ -97,8 +97,12 @@ export function queryFields(rawQuery: string | undefined): Field[] {
   return Array.from(new URLSearchParams(rawQuery), ([name, value]) => ({ name, value }))
 }
 
+// 只有收到目标 HTTP 响应时才有状态码，连接诊断独立于套件 API 错误。
+export type SendOutcome = ({ kind: 'response' } & Preview) | { kind: 'failure'; error: string }
+
 export interface Preview {
   status: number
+  bodyBytes: number
   elapsedMs: number
   headers: Field[]
   body: string
@@ -109,6 +113,8 @@ export interface Preview {
 
 /** 单次请求记录中保留的执行摘要。 */
 export interface RequestRecord {
+  name: string | null
+  environmentName: string | null
   id: string
   method: string
   url: string | null
@@ -218,4 +224,22 @@ export function parseVariables(value: string): Record<string, unknown> {
     throw new Error('invalidVariables')
   }
   return parsed as Record<string, unknown>
+}
+
+/** 仅适用于当前套件实例的单次请求。 */
+export interface HistorySettings {
+  enabled: boolean
+  maxBodyKib: number
+  maxRecords: number
+  retentionDays: number
+}
+
+/** 详情才包含受保留策略约束的响应，摘要列表不会预取正文。 */
+export interface RequestDetail extends RequestRecord {
+  mediaType: string | null
+  responseBytes: number | null
+  fileName: string | null
+  previewTruncated: boolean
+  bodyState: 'stored' | 'empty' | 'failed' | 'file' | 'binary' | 'disabled' | 'expired' | 'legacy'
+  payload: Pick<Preview, 'body' | 'headers' | 'truncated'> | null
 }

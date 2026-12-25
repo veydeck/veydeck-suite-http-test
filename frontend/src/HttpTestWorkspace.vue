@@ -34,6 +34,7 @@ import type {
   MissingVariable,
   RunPreview,
   Preview,
+  SendOutcome,
   RequestRecord,
   RequestSpec,
   Run,
@@ -49,7 +50,10 @@ import { useInitialData } from '@/composables/useInitialData'
 import { useRunDetails } from '@/composables/useRunDetails'
 import { displayResponseHeader } from '@/responseHeaders'
 import ResponsePanel from '@/components/ResponsePanel.vue'
-import BodyPreview from './components/BodyPreview.vue'
+import MessagePreview from '@/components/MessagePreview.vue'
+import { historyTime } from '@/historyTime'
+import HistorySettings from '@/components/HistorySettings.vue'
+import RequestHistory from '@/components/RequestHistory.vue'
 import EnvironmentPanel from './components/EnvironmentPanel.vue'
 import ExecutionSettings from './components/ExecutionSettings.vue'
 import FieldEditor from './components/FieldEditor.vue'
@@ -208,7 +212,6 @@ const steps = ref<(Step & { editorKey: number })[]>([])
 const scenarioStepsList = ref<HTMLElement>()
 let nextStepKey = 0
 const preview = ref<Preview>()
-const responseError = ref('')
 const responseSection = ref('body')
 const operationBusy = ref(false)
 const busy = computed(() => operationBusy.value || initializing.value)
@@ -423,6 +426,10 @@ function errorText(cause: unknown) {
       '无法构造请求，请检查 URL、请求头、正文和变量。',
       'Check the URL, headers, body, and variables.',
     ],
+    invalidHistorySettings: [
+      '请检查正文上限、记录条数和保留时间。',
+      'Check body size, record count and retention period.',
+    ],
     invalidTimeout: [
       '请在「配置 → 请求」中填写 100–60000 毫秒的整数超时。',
       'Enter an integer timeout from 100 to 60000 ms in Settings → Request.',
@@ -477,8 +484,8 @@ function errorText(cause: unknown) {
     ],
     timeout: ['请求超时。', 'Request timed out.'],
     tlsCertificateError: [
-      'TLS 证书校验失败。请检查证书是否受信任、有效且匹配目标地址。',
-      'TLS certificate verification failed. Check that the certificate is trusted, valid, and matches the target.',
+      'TLS 证书校验失败。请检查证书有效期、信任链和目标地址。仅对可信的自签名测试服务，可在「配置 → 请求」中启用「跳过 TLS 证书校验」。',
+      'TLS certificate verification failed. Check the validity period, chain of trust and target address. For trusted self-signed test services only, enable “Skip TLS certificate verification” in Settings → Request.',
     ],
     transportError: ['连接目标失败。', 'Unable to connect to the target.'],
     downloadExpired: [
@@ -518,13 +525,13 @@ const { currentRun, failedRunId, followRun, stopRunTracking } = useRunDetails(
   report,
 )
 /** 串行提交用户操作，同时报告服务错误。 */
-async function perform(action: () => Promise<void>) {
+async function perform(action: () => Promise<void>, failureTitle?: string) {
   if (busy.value) return
   operationBusy.value = true
   try {
     await action()
   } catch (cause) {
-    report(cause)
+    report(cause, failureTitle)
   } finally {
     operationBusy.value = false
   }
@@ -576,7 +583,6 @@ function selectRequest(saved?: SavedRequest) {
     query: [...queryFields(target.rawQuery), ...draft.query],
   }
   preview.value = undefined
-  responseError.value = ''
   responseSection.value = 'body'
   requestSection.value = 'query'
   if (requestPage.value !== 'requests') void router.push({ name: 'requests' })
@@ -718,57 +724,53 @@ function startBrowserDownload(id: string, name: string) {
   link.remove()
 }
 
+/** 只有收到目标 HTTP 响应才切换到预览，传输和变量错误统一通知一次。 */
 const sendRequest = (download = false) =>
-  perform(async () => {
-    const draft = request.value
-    let result: Preview | undefined
-    let failure = ''
-    const environment = environmentTitle.value
-    let field: MissingVariable['field'] | undefined
-    try {
-      result = await api<Preview>('send', 'POST', {
-        request: currentRequest(),
-        environmentId: activeEnvironmentId.value,
-        variables: preparedVariables(),
-        download,
-      })
-    } catch (cause) {
-      if (cause instanceof Error && cause.message === 'missingVariable' && cause.cause) {
-        const detail = cause.cause as MissingVariable
-        failure = variableError(detail, environment)
-        field = detail.field
-      } else if (
-        cause instanceof Error &&
-        [
-          'dnsError',
-          'connectionRefused',
-          'connectTimeout',
-          'tlsHandshakeError',
-          'timeout',
-          'tlsCertificateError',
-          'transportError',
-        ].includes(cause.message)
-      ) {
-        failure = errorText(cause)
-      } else throw cause
-    } finally {
-      if (tab.value === 'runs') void loadHistoryPage(true)
-    }
-    if (result?.downloadId && result.file) {
-      // 原生下载保持流式传输，只在当前响应仍然可见时显示传输错误。
-      const transfer = api<void>(`downloads/${encodeURIComponent(result.downloadId)}/result`)
-      startBrowserDownload(result.downloadId, result.file.name)
-      void transfer.catch((cause) => {
-        if (preview.value?.downloadId === result.downloadId) report(cause)
-      })
-    }
-    if (request.value !== draft) return
-    preview.value = result
-    missingField.value = field
-    responseError.value = failure
-    responseSection.value = 'body'
-    if (tab.value === 'requests') await router.push({ name: 'response' })
-  })
+  perform(
+    async () => {
+      const draft = request.value
+      let result: SendOutcome
+      const environment = environmentTitle.value
+      let field: MissingVariable['field'] | undefined
+      try {
+        result = await api<SendOutcome>('send', 'POST', {
+          name: requestName.value,
+          request: currentRequest(),
+          environmentId: activeEnvironmentId.value,
+          variables: preparedVariables(),
+          download,
+        })
+      } catch (cause) {
+        if (disposed || request.value !== draft) return
+        if (cause instanceof Error && cause.message === 'missingVariable' && cause.cause) {
+          const detail = cause.cause as MissingVariable
+          result = { kind: 'failure', error: variableError(detail, environment) }
+          field = detail.field
+        } else throw cause
+      } finally {
+        if (tab.value === 'runs') void loadHistoryPage(true)
+      }
+      if (result.kind === 'response' && result.downloadId && result.file) {
+        // 原生下载保持流式传输，只在当前响应仍然可见时显示传输错误。
+        const transfer = api<void>(`downloads/${encodeURIComponent(result.downloadId)}/result`)
+        startBrowserDownload(result.downloadId, result.file.name)
+        void transfer.catch((cause) => {
+          if (preview.value?.downloadId === result.downloadId) report(cause)
+        })
+      }
+      if (disposed || request.value !== draft) return
+      missingField.value = field
+      if (result.kind === 'failure') {
+        preview.value = undefined
+        report(result.error, t('请求失败', 'Request failed'))
+        return
+      }
+      preview.value = result
+      responseSection.value = 'body'
+      if (tab.value === 'requests') await router.push({ name: 'response' })
+    },
+    t('发送失败', 'Send failed'),
+  )
 
 const sendActions = computed(() => [
   {
@@ -778,15 +780,22 @@ const sendActions = computed(() => [
 ])
 
 const saveRequest = () =>
-  perform(async () => {
-    const id = requestId.value
-    const saved = await api<SavedRequest>(id ? `requests/${id}` : 'requests', id ? 'PUT' : 'POST', {
-      name: requestName.value,
-      request: currentRequest(),
-    })
-    requestId.value = saved.id
-    requests.value = await api<SavedRequest[]>('requests')
-  })
+  perform(
+    async () => {
+      const id = requestId.value
+      const saved = await api<SavedRequest>(
+        id ? `requests/${id}` : 'requests',
+        id ? 'PUT' : 'POST',
+        {
+          name: requestName.value,
+          request: currentRequest(),
+        },
+      )
+      requestId.value = saved.id
+      requests.value = await api<SavedRequest[]>('requests')
+    },
+    t('保存失败', 'Save failed'),
+  )
 
 const deleteRequest = () =>
   perform(async () => {
@@ -965,21 +974,11 @@ function requestOutcome(record: RequestRecord) {
   return record.error === 'timeout' ? t('超时', 'Timeout') : t('失败', 'Failed')
 }
 
-/** 构建当前请求记录的详情字段。 */
-const requestRecordDetails = computed(() => {
-  const record = selectedHistory.value
-  if (record?.kind !== 'request') return []
-  return [
-    { label: t('方法', 'Method'), value: record.method || '—' },
-    { label: t('地址', 'Address'), value: record.url ?? '—' },
-    { label: t('时间', 'Time'), value: new Date(record.launchedAtMs).toLocaleString() },
-    { label: t('耗时', 'Duration'), value: `${record.elapsedMs.toFixed(1)} ms` },
-    {
-      label: t('结果', 'Result'),
-      value: record.error ? errorText(record.error) : requestOutcome(record),
-    },
-  ]
-})
+/** 从无正文提示进入记录策略配置。 */
+function openHistorySettings() {
+  settingsSection.value = 'history'
+  void router.push({ name: 'settings' })
+}
 
 watch(tab, () => {
   historyMenu.value?.hidePopover()
@@ -1216,6 +1215,14 @@ onBeforeUnmount(() => {
               @click="settingsSection = 'loadTest'"
               >{{ t('压测', 'Load test') }}</VeyButton
             >
+            <VeyButton
+              class="list-item"
+              data-ui="settings-history"
+              :disabled="!!pendingRun"
+              :aria-pressed="settingsSection === 'history'"
+              @click="settingsSection = 'history'"
+              >{{ t('记录', 'History') }}</VeyButton
+            >
           </template>
           <template v-else>
             <VeyTooltip
@@ -1243,6 +1250,12 @@ onBeforeUnmount(() => {
                 @keydown.shift.f10="openHistoryMenu($event, entry)"
               >
                 <template v-if="entry.kind === 'request'">
+                  <span
+                    v-if="entry.name || entry.environmentName"
+                    class="record-name"
+                    :title="[entry.name, entry.environmentName].filter(Boolean).join(' · ')"
+                    >{{ [entry.name, entry.environmentName].filter(Boolean).join(' · ') }}</span
+                  >
                   <span class="history-request-line">
                     <span v-if="entry.method" class="method-text">{{ entry.method }}</span>
                     <span class="history-url" data-ui="history-url">
@@ -1251,7 +1264,7 @@ onBeforeUnmount(() => {
                   </span>
                   <small
                     >{{ requestOutcome(entry) }} ·
-                    {{ new Date(entry.launchedAtMs).toLocaleString() }}</small
+                    {{ historyTime(entry.launchedAtMs, true) }}</small
                   >
                 </template>
                 <template v-else>
@@ -1400,12 +1413,7 @@ onBeforeUnmount(() => {
                 />
               </div>
             </div>
-            <ResponsePanel
-              v-else
-              v-model="responseSection"
-              :preview="preview"
-              :response-error="responseError"
-            />
+            <ResponsePanel v-else v-model="responseSection" :preview="preview" />
           </div>
         </template>
         <template v-else-if="tab === 'scenarios'">
@@ -1604,7 +1612,7 @@ onBeforeUnmount(() => {
                       ]"
                     >
                       <template #body
-                        ><BodyPreview v-if="result.message" :message="result.message"
+                        ><MessagePreview v-if="result.message" :message="result.message"
                       /></template>
                     </VeyDescriptions>
                   </div>
@@ -1708,7 +1716,9 @@ onBeforeUnmount(() => {
               </li>
             </ol>
           </section>
+          <HistorySettings v-if="settingsSection === 'history' && !pendingRun" @error="report" />
           <ExecutionSettings
+            v-else
             :section="settingsSection"
             v-model:timeout-ms="request.timeoutMs"
             v-model:skip-tls-verification="request.skipTlsVerification"
@@ -1721,14 +1731,13 @@ onBeforeUnmount(() => {
           />
         </section>
         <template v-else>
-          <div
+          <RequestHistory
             v-if="selectedHistory?.kind === 'request'"
-            class="panel history-detail"
-            data-ui="request-record-detail"
-          >
-            <h2>{{ t('请求记录', 'Request record') }}</h2>
-            <VeyDescriptions :items="requestRecordDetails" :column="1" />
-          </div>
+            :id="selectedHistory.id"
+            :error-text="errorText"
+            @error="report"
+            @settings="openHistorySettings"
+          />
           <div
             v-else-if="currentRun && currentRun.id === selectedHistory?.id"
             class="panel workspace-panel run-panel"

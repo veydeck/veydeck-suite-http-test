@@ -1,8 +1,8 @@
 import { onScopeDispose, ref } from 'vue'
 import type { ToastItem } from '@veydeck/vue'
-import { t } from '@/suite'
+import { bridge, t } from '@/suite'
 
-/** 在工作区外展示操作错误，离开套件时清理计时器和迟到的通知。 */
+/** 优先交给主控统一通知，独立运行时由套件管理提示的生命周期。 */
 export function useWorkspaceFeedback(errorText: (cause: unknown) => string) {
   const toasts = ref<ToastItem[]>([])
   const timers = new Map<string, number>()
@@ -17,18 +17,20 @@ export function useWorkspaceFeedback(errorText: (cause: unknown) => string) {
   }
 
   /** 手动操作每次失败都反馈，轮询由对应任务控制故障周期。 */
-  function report(cause: unknown) {
+  function report(cause: unknown, action = t('操作失败', 'Operation failed')) {
     if (disposed) return
-    const id = String(++sequence)
-    toasts.value.push({
-      id,
-      type: 'error',
-      title: t('操作失败', 'Operation failed'),
+    const notification = {
+      type: 'error' as const,
+      title: t('HTTP 测试', 'HTTP Test') + ' · ' + action,
       message: errorText(cause),
-    })
+      duration: 5000,
+    }
+    if (bridge.notify(notification)) return
+    const id = String(++sequence)
+    toasts.value.push({ id, ...notification })
     timers.set(
       id,
-      window.setTimeout(() => closeToast(id), 5000),
+      window.setTimeout(() => closeToast(id), notification.duration),
     )
   }
 

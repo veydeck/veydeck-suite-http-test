@@ -32,6 +32,7 @@ use crate::{
         validate_saved_credentials,
     },
     models::*,
+    response_history::{self, HistorySettings},
     runner::{self, Metrics, Run, Step},
     store,
 };
@@ -187,8 +188,12 @@ pub fn routes() -> Router<State> {
         .route("/api/request-records", get(list_request_records))
         .route("/api/history", get(list_history))
         .route(
+            "/api/history/settings",
+            get(history_settings).put(save_history_settings),
+        )
+        .route(
             "/api/request-records/{id}",
-            axum::routing::delete(delete_request_record),
+            get(request_record).delete(delete_request_record),
         )
         .route("/api/requests", get(list_requests).post(create_request))
         .route(
@@ -218,25 +223,31 @@ async fn config(Extract(state): Extract<State>) -> Json<serde_json::Value> {
     )
 }
 
-fn status_for(error: RequestFailure) -> ApiError {
-    let status = match error {
-        RequestFailure::Invalid | RequestFailure::Missing(_) => StatusCode::BAD_REQUEST,
-        RequestFailure::Timeout | RequestFailure::ConnectTimeout => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::BAD_GATEWAY,
-    };
-    let mut result = ApiError::new(status, error.label());
+/// 构造请求前发现的输入错误，由客户端修正后再提交。
+fn invalid_draft(error: RequestFailure) -> ApiError {
+    let mut result = ApiError::bad(error.label());
     if let RequestFailure::Missing(detail) = error {
         result.missing = Some(detail);
     }
     result
 }
 
+/// 目标的 HTTP 状态和传输失败都属于测试结果，避免被代理当作套件故障。
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum SendOutcome {
+    Response(ResponsePreview),
+    Failure { error: &'static str },
+}
+
+/// 使用同一次执行的结果生成响应和历史摘要，存储失败仍作为 API 错误返回。
 async fn send(
     Extract(state): Extract<State>,
     Json(input): Json<SendRequest>,
-) -> Result<Json<ResponsePreview>> {
-    let variables =
-        execution_variables(&state, input.environment_id.as_deref(), input.variables).await?;
+) -> Result<Json<SendOutcome>> {
+    let (environment_name, variables) =
+        execution_environment(&state, input.environment_id.as_deref(), input.variables).await?;
+    let policy = read_history_settings(&state).await?;
     let id = Uuid::now_v7();
     let started = Instant::now();
     let outcome = tokio::select! {
@@ -244,11 +255,13 @@ async fn send(
         outcome = send_preview(&state, &input.request, &variables, input.download) => outcome,
     };
     let (elapsed_ms, status, error) = match &outcome {
-        Ok(preview) => (preview.elapsed_ms, Some(i64::from(preview.status)), None),
-        Err(error) => (
+        Ok(SendOutcome::Response(preview)) => {
+            (preview.elapsed_ms, Some(i64::from(preview.status)), None)
+        }
+        Ok(SendOutcome::Failure { error }) | Err(ApiError { code: error, .. }) => (
             started.elapsed().as_secs_f64() * 1000.0,
             None,
-            Some(error.code.to_owned()),
+            Some((*error).to_owned()),
         ),
     };
     let method = Method::from_bytes(input.request.method.as_bytes())
@@ -264,9 +277,16 @@ async fn send(
                 .next()
                 .map(|url| url.chars().take(2048).collect())
         });
-    store::record_request(
+    response_history::record(
         &state.0.db,
         &RequestRecord {
+            name: input
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| n.chars().take(120).collect()),
+            environment_name: Some(environment_name),
             id: id.to_string(),
             method: method.map_or_else(String::new, |method| method.to_string()),
             url,
@@ -274,6 +294,11 @@ async fn send(
             elapsed_ms,
             status,
             error,
+        },
+        policy,
+        match &outcome {
+            Ok(SendOutcome::Response(preview)) => Some(preview),
+            _ => None,
         },
     )
     .await
@@ -287,16 +312,21 @@ async fn send_preview(
     spec: &RequestSpec,
     variables: &Variables,
     download: bool,
-) -> Result<ResponsePreview> {
+) -> Result<SendOutcome> {
     let request = state
         .0
         .executor
         .prepare(spec, variables)
-        .map_err(status_for)?;
+        .map_err(invalid_draft)?;
     let started = Instant::now();
-    let response = HttpExecutor::open_response(request)
-        .await
-        .map_err(status_for)?;
+    let response = match HttpExecutor::open_response(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(SendOutcome::Failure {
+                error: error.label(),
+            });
+        }
+    };
     let status = response.status();
     if status.is_success()
         && !matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)
@@ -318,11 +348,16 @@ async fn send_preview(
                 .map_err(download_error)?;
             preview.download_id = Some(id.to_string());
         }
-        return Ok(preview);
+        return Ok(SendOutcome::Response(preview));
     }
-    HttpExecutor::read_response(response, started, true, false)
-        .await
-        .map_err(status_for)
+    Ok(
+        match HttpExecutor::read_response(response, started, true, false).await {
+            Ok(preview) => SendOutcome::Response(preview),
+            Err(error) => SendOutcome::Failure {
+                error: error.label(),
+            },
+        },
+    )
 }
 
 /// 将已收到的文件响应流转交给浏览器。
@@ -357,6 +392,49 @@ async fn list_request_records(Extract(state): Extract<State>) -> Result<Json<Vec
         .await
         .map(Json)
         .map_err(ApiError::internal)
+}
+
+/// 读取当前实例的报文保留策略。
+async fn read_history_settings(state: &State) -> Result<HistorySettings> {
+    let mut connection = state.0.db.acquire().await.map_err(ApiError::internal)?;
+    response_history::settings(&mut connection)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// 配置页单独读取保存策略，避免阻塞请求工作区加载。
+async fn history_settings(Extract(state): Extract<State>) -> Result<Json<HistorySettings>> {
+    read_history_settings(&state).await.map(Json)
+}
+
+/// 校验策略边界，更新配置并清理超过期限和条数的报文。
+async fn save_history_settings(
+    Extract(state): Extract<State>,
+    Json(settings): Json<HistorySettings>,
+) -> Result<Json<HistorySettings>> {
+    if !settings.valid() {
+        return Err(ApiError::bad("invalidHistorySettings"));
+    }
+    response_history::update_settings(&state.0.db, settings)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(settings))
+}
+
+/// 历史正文可能包含敏感业务数据，禁止中间代理和浏览器缓存。
+async fn request_record(
+    Extract(state): Extract<State>,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let record = response_history::detail(&state.0.db, &id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::missing)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(record),
+    )
+        .into_response())
 }
 
 /// 删除一条请求记录。
@@ -518,8 +596,19 @@ async fn delete_environment(
 async fn execution_variables(
     state: &State,
     environment_id: Option<&str>,
-    mut temporary: Variables,
+    temporary: Variables,
 ) -> Result<Variables> {
+    Ok(execution_environment(state, environment_id, temporary)
+        .await?
+        .1)
+}
+
+/// 同一次读取取得环境名称和变量，避免执行期间改名导致历史快照错配。
+async fn execution_environment(
+    state: &State,
+    environment_id: Option<&str>,
+    mut temporary: Variables,
+) -> Result<(String, Variables)> {
     let id = environment_id.unwrap_or(DEFAULT_ENVIRONMENT_ID);
     let environment = store::get::<Environment>(&state.0.db, "environment", id)
         .await
@@ -531,7 +620,7 @@ async fn execution_variables(
         .map(|(name, value)| (name, serde_json::Value::String(value)))
         .collect::<Variables>();
     variables.append(&mut temporary);
-    Ok(variables)
+    Ok((environment.name, variables))
 }
 
 async fn create_request(
@@ -818,7 +907,7 @@ fn preview_targets(state: &State, steps: &[Step], variables: &Variables) -> Resu
             .0
             .executor
             .prepare(&step.request, &available)
-            .map_err(status_for)?
+            .map_err(invalid_draft)?
             .build()
             .map_err(|_| ApiError::bad("invalidRequest"))?;
         let runtime = dynamic.iter().any(|token: &String| {
@@ -895,7 +984,7 @@ async fn start_run(
         resolve_source(&state, input.source).await?
     };
     for step in &steps {
-        validate_http_url_template(&step.request.url).map_err(status_for)?;
+        validate_http_url_template(&step.request.url).map_err(invalid_draft)?;
     }
     let variables =
         execution_variables(&state, input.environment_id.as_deref(), input.variables).await?;

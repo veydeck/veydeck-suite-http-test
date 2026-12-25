@@ -18,6 +18,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool, Box<dyn std::error::Error>>
     let options = SqliteConnectOptions::new()
         .filename(path.join("http-test.db"))
         .create_if_missing(true)
+        .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
@@ -62,6 +63,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool, Box<dyn std::error::Error>>
             .await?;
     }
     migrate_run_timestamps(&mut transaction).await?;
+    crate::response_history::migrate(&mut transaction).await?;
     sqlx::query("INSERT OR IGNORE INTO terminal_audits(run_id) SELECT id FROM runs WHERE status IN ('running', 'stopping')")
         .execute(&mut *transaction).await?;
     sqlx::query("UPDATE runs SET status = 'interrupted' WHERE status IN ('running', 'stopping')")
@@ -108,28 +110,10 @@ async fn migrate_run_timestamps(
     Ok(())
 }
 
-/// 保存单次请求的执行摘要。
-pub async fn record_request(pool: &SqlitePool, record: &RequestRecord) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO request_records(id, method, url, launched_at_ms, elapsed_ms, status, error)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&record.id)
-    .bind(&record.method)
-    .bind(&record.url)
-    .bind(record.launched_at_ms)
-    .bind(record.elapsed_ms)
-    .bind(record.status)
-    .bind(&record.error)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// 读取最近的单次请求记录。
 pub async fn list_request_records(pool: &SqlitePool) -> Result<Vec<RequestRecord>, sqlx::Error> {
     sqlx::query::<sqlx::Sqlite>(
-        "SELECT id, method, url, launched_at_ms, elapsed_ms, status, error FROM request_records
+        "SELECT id, method, url, launched_at_ms, elapsed_ms, status, error, name, environment_name FROM request_records
          ORDER BY launched_at_ms DESC, id DESC LIMIT 100",
     )
     .try_map(|row| read_request_record(&row))
@@ -138,8 +122,10 @@ pub async fn list_request_records(pool: &SqlitePool) -> Result<Vec<RequestRecord
 }
 
 /// 从持久层记录读取请求摘要。
-fn read_request_record(row: &SqliteRow) -> Result<RequestRecord, sqlx::Error> {
+pub fn read_request_record(row: &SqliteRow) -> Result<RequestRecord, sqlx::Error> {
     Ok(RequestRecord {
+        name: row.try_get("name")?,
+        environment_name: row.try_get("environment_name")?,
         id: row.try_get("id")?,
         method: row.try_get("method")?,
         url: row.try_get("url")?,
@@ -161,7 +147,7 @@ pub async fn list_history(
         "SELECT * FROM (
             SELECT * FROM (
                 SELECT 'request' AS kind, id, launched_at_ms, method, url, elapsed_ms, status, error,
-                       NULL AS run_name, NULL AS run_status
+                       NULL AS run_name, NULL AS run_status, name, environment_name
                 FROM request_records
                 WHERE ?1 AND (launched_at_ms, id) <= (?3, ?4)
                       AND (launched_at_ms, id, 'request') < (?3, ?4, ?5)
@@ -169,7 +155,7 @@ pub async fn list_history(
             )
             UNION ALL
             SELECT * FROM (
-                SELECT 'run', id, launched_at_ms, NULL, NULL, NULL, NULL, NULL, name, status
+                SELECT 'run', id, launched_at_ms, NULL, NULL, NULL, NULL, NULL, name, status, NULL, NULL
                 FROM runs
                 WHERE ?2 AND deleted = 0 AND (launched_at_ms, id) <= (?3, ?4)
                       AND (launched_at_ms, id, 'run') < (?3, ?4, ?5)

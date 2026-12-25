@@ -178,8 +178,12 @@ body:has(.history-url-tooltip[aria-describedby]) > .vl-tooltip-content {
 .history-filter + .sidebar-content {
   padding-block-start: 0;
 }
-.history-detail {
-  overflow-wrap: anywhere;
+.record-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
 }
 .workarea {
   min-width: 0;
@@ -581,6 +585,12 @@ body:has([data-page='http-test']) .vl-toast-container {
     overflow: auto;
     border-right: 0;
     border-bottom: 1px solid var(--vdl-border-subtle);
+  }
+  .sidebar:has(.history-filter) {
+    max-height: min(210px, 28dvh);
+  }
+  .sidebar:has(.history-filter) .sidebar-footer {
+    display: none;
   }
   .topbar {
     grid-template-columns: minmax(0, 1fr) auto;

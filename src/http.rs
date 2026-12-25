@@ -404,11 +404,21 @@ fn preview_response(
     body: Vec<u8>,
     truncated: bool,
 ) -> ResponsePreview {
+    // 预览边界可能切开最后一个 UTF-8 字符，不能因此将整份文本判成二进制。
+    let text = match std::str::from_utf8(&body) {
+        Ok(value) => std::borrow::Cow::Borrowed(value),
+        Err(error) if truncated && error.error_len().is_none() => {
+            String::from_utf8_lossy(&body[..error.valid_up_to()])
+        }
+        Err(_) => String::from_utf8_lossy(&body),
+    };
     ResponsePreview {
         status,
+        is_utf8: matches!(text, std::borrow::Cow::Borrowed(_)),
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         headers,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body_bytes: body.len(),
+        body: text.into_owned(),
         truncated,
         file: None,
         download_id: None,
