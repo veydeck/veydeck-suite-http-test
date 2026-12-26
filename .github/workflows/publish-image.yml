@@ -1,5 +1,5 @@
 name: Publish Docker Image
-run-name: Publish veydeck/http-test:0.1.0-alpha.2
+run-name: Publish veydeck/http-test:0.1.0-alpha.3
 
 on:
   workflow_dispatch:
